@@ -526,6 +526,15 @@ async def prepare_input_with_session(
                 output_pruning_indexes = set(prune_history_indexes)
                 if len(converted_history) == history_window_limit:
                     _omit_boundary_assistant_message_ids(converted_history)
+                    if (
+                        resolved_settings.limit is not None
+                        and not is_openai_conversation_session
+                        and _leading_fragment_has_function_call_id(converted_history)
+                        and await _window_cut_off_reasoning(
+                            session, history, resolved_settings.limit, wrapper
+                        )
+                    ):
+                        _omit_boundary_function_call_ids(converted_history)
     else:
         if not callable(session_input_callback):
             raise UserError(
@@ -1893,6 +1902,83 @@ def _omit_boundary_assistant_message_ids(history: list[TResponseInputItem]) -> N
             item_id = message.get("id")
             if isinstance(item_id, str) and item_id.startswith("msg_"):
                 del message["id"]
+
+
+# How far behind a full window the evidence read looks. It only has to reach the start of the
+# response that the window cut into, so it is bounded by the output items of one response.
+_BOUNDARY_LOOKBEHIND_ITEMS = 16
+
+
+def _is_model_output_item(item: Any) -> bool:
+    """Return whether a stored item is a non-reasoning output item of a model response."""
+    if not isinstance(item, dict):
+        return False
+    item_type = item.get("type")
+    if item_type == "message" or (item_type is None and "role" in item):
+        return item.get("role") == "assistant"
+    return isinstance(item_type, str) and (
+        item_type.endswith("_call") or item_type in ("mcp_list_tools", "mcp_approval_request")
+    )
+
+
+def _leading_fragment_has_function_call_id(history: list[TResponseInputItem]) -> bool:
+    """Return whether the window starts with response output that holds an `fc_` item ID."""
+    for item in history:
+        if not _is_model_output_item(item):
+            return False
+        item_id = item.get("id")
+        if (
+            item.get("type") == "function_call"
+            and isinstance(item_id, str)
+            and item_id.startswith("fc_")
+        ):
+            return True
+    return False
+
+
+async def _window_cut_off_reasoning(
+    session: Session,
+    window: list[TResponseInputItem],
+    limit: int,
+    wrapper: RunContextWrapper[Any] | None,
+) -> bool:
+    """Read a few items behind a full window to see whether it cut off a reasoning item.
+
+    The extra items are evidence only and are never sent. Anything other than a reasoning item
+    found directly behind the window's leading response output means "no evidence": the start of
+    the history, an input item, a store that returns no more than the window, a concurrent write,
+    a failed read, or a response longer than the look-behind.
+    """
+    try:
+        probe = await _session_get_items(
+            session, limit=limit + _BOUNDARY_LOOKBEHIND_ITEMS, wrapper=wrapper
+        )
+    except Exception:
+        # The window from the first read is still usable, so the turn continues as before.
+        return False
+    if len(probe) <= limit or probe[-limit:] != window:
+        return False
+    for item in reversed(probe[:-limit]):
+        if isinstance(item, dict) and item.get("type") == "reasoning":
+            return True
+        if not _is_model_output_item(item):
+            return False
+    return False
+
+
+def _omit_boundary_function_call_ids(history: list[TResponseInputItem]) -> None:
+    """Replay leading function calls by value once their reasoning item is known to be cut."""
+    for item in history:
+        if not _is_model_output_item(item):
+            break
+        call = cast(dict[str, Any], item)
+        item_id = call.get("id")
+        if (
+            call.get("type") == "function_call"
+            and isinstance(item_id, str)
+            and item_id.startswith("fc_")
+        ):
+            del call["id"]
 
 
 def _sanitize_openai_conversation_history_items_for_model_input(
