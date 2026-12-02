@@ -62,6 +62,7 @@ from .blocked_output import (
 )
 from .items import (
     _TOOL_CALL_TO_OUTPUT_TYPE,
+    SESSION_REASONING_PARENT_KEY,
     NestedHistoryOwnedItem,
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
@@ -526,6 +527,8 @@ async def prepare_input_with_session(
                 output_pruning_indexes = set(prune_history_indexes)
                 if len(converted_history) == history_window_limit:
                     _omit_boundary_assistant_message_ids(converted_history)
+                if not is_openai_conversation_session:
+                    _omit_function_call_ids_without_recorded_reasoning(history, converted_history)
     else:
         if not callable(session_input_callback):
             raise UserError(
@@ -873,12 +876,27 @@ async def save_result_to_session(
     persistence_reasoning_item_id_policy = (
         None if is_openai_conversation_session else resolved_reasoning_item_id_policy
     )
+    reasoning_parents = (
+        {}
+        if is_openai_conversation_session or persistence_reasoning_item_id_policy == "omit"
+        else _reasoning_parents_by_run_item(new_items)
+    )
     new_items_as_input: list[TResponseInputItem] = []
     for run_item in new_run_items:
         converted = run_item_to_input_item(run_item, persistence_reasoning_item_id_policy)
         if converted is None:
             continue
-        new_items_as_input.append(ensure_input_item_format(converted))
+        converted = ensure_input_item_format(converted)
+        reasoning_parent = reasoning_parents.get(id(run_item))
+        if (
+            reasoning_parent is not None
+            and isinstance(converted, dict)
+            and converted.get("type") == "function_call"
+        ):
+            tagged = dict(converted)
+            tagged[SESSION_REASONING_PARENT_KEY] = reasoning_parent
+            converted = cast(TResponseInputItem, tagged)
+        new_items_as_input.append(converted)
 
     ignore_ids_for_matching = _ignore_ids_for_matching(session)
 
@@ -1893,6 +1911,52 @@ def _omit_boundary_assistant_message_ids(history: list[TResponseInputItem]) -> N
             item_id = message.get("id")
             if isinstance(item_id, str) and item_id.startswith("msg_"):
                 del message["id"]
+
+
+def _reasoning_parents_by_run_item(run_items: Sequence[RunItem]) -> dict[int, str]:
+    """Map each run item of a turn to the reasoning item that preceded it in the same response.
+
+    A turn's items are one model response followed by local tool outputs, so a local output ends
+    the response. Items saved by an earlier run are not in this list and are never linked.
+    """
+    parents: dict[int, str] = {}
+    reasoning_id: str | None = None
+    for run_item in run_items:
+        if isinstance(run_item, ToolCallOutputItem | HandoffOutputItem | MCPApprovalResponseItem):
+            reasoning_id = None
+        elif run_item.type == "reasoning_item":
+            raw_id = getattr(run_item.raw_item, "id", None)
+            reasoning_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        elif reasoning_id is not None:
+            parents[id(run_item)] = reasoning_id
+    return parents
+
+
+def _omit_function_call_ids_without_recorded_reasoning(
+    stored: list[TResponseInputItem], history: list[TResponseInputItem]
+) -> None:
+    """Replay a stored function call by value when its recorded reasoning item was not read.
+
+    Calls without a recorded reasoning item (older histories, other writers) are left unchanged.
+    """
+    reasoning_ids = {
+        item.get("id")
+        for item in stored
+        if isinstance(item, dict) and item.get("type") == "reasoning"
+    }
+    for stored_item, item in zip(stored, history, strict=False):
+        if not isinstance(stored_item, dict) or stored_item.get("type") != "function_call":
+            continue
+        parent = stored_item.get(SESSION_REASONING_PARENT_KEY)
+        call = cast(dict[str, Any], item)
+        item_id = call.get("id")
+        if (
+            isinstance(parent, str)
+            and parent not in reasoning_ids
+            and isinstance(item_id, str)
+            and item_id.startswith("fc_")
+        ):
+            del call["id"]
 
 
 def _sanitize_openai_conversation_history_items_for_model_input(
