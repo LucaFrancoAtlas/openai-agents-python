@@ -72,6 +72,9 @@ class FakeChatServer:
         self.duplicate_in_one_response = duplicate_in_one_response
         self.requests: list[dict[str, Any]] = []
         self.questions = 0
+        # SDK warnings that name call_0, and how many had been logged when each request arrived.
+        self.collision_warnings: list[logging.LogRecord] = []
+        self.warnings_at_request: list[int] = []
 
     def _ids(self) -> tuple[str, str]:
         n = len(self.requests)
@@ -99,6 +102,7 @@ class FakeChatServer:
     def handler(self, request: Any) -> Any:
         body = json.loads(request.content)
         self.requests.append(body)
+        self.warnings_at_request.append(len(self.collision_warnings))
         message, finish_reason = self._message(body)
         _, completion_id = self._ids()
         if not body.get("stream"):
@@ -166,6 +170,15 @@ async def _conversation(
 ) -> tuple[list[dict[str, Any]], list[TResponseInputItem]]:
     """Runs the four turns and returns the turn-4 messages and the stored items."""
     EXECUTED.clear()
+
+    class CollisionWarnings(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING and "call_0" in record.getMessage():
+                server.collision_warnings.append(record)
+
+    handler = CollisionWarnings()
+    sdk_logger = logging.getLogger("openai.agents")
+    sdk_logger.addHandler(handler)
     client = AsyncOpenAI(
         api_key="test",
         base_url="http://fake/v1",
@@ -180,6 +193,7 @@ async def _conversation(
         await _run(agent, "summarize", session, streamed)
         return server.requests[-1]["messages"], await session.get_items()
     finally:
+        sdk_logger.removeHandler(handler)
         session.close()
 
 
@@ -226,15 +240,18 @@ def _expected_pairs(identical_arguments: bool) -> list[tuple[int, str, str]]:
 
 
 def _stored_pairs(stored: list[TResponseInputItem]) -> list[tuple[str, str]]:
-    """(call arguments, output) for each stored call, paired with the next stored output."""
+    """(call arguments, output) for each stored call, paired with the next stored output
+    that carries the same call ID."""
     pairs: list[tuple[str, str]] = []
-    pending: list[str] = []
+    pending: list[tuple[str, str]] = []
     for raw in stored:
         item = cast(dict[str, Any], raw)
         if item.get("type") == "function_call":
-            pending.append(item["arguments"])
+            pending.append((item["call_id"], item["arguments"]))
         elif item.get("type") == "function_call_output":
-            pairs.append((pending.pop(0), item["output"]))
+            call_id, arguments = pending.pop(0)
+            assert item["call_id"] == call_id, "a stored output follows another call's ID"
+            pairs.append((arguments, item["output"]))
     assert not pending, "a stored call has no stored output"
     return pairs
 
@@ -263,16 +280,14 @@ async def test_every_stored_pair_reaches_the_next_request_under_its_question(
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
-async def test_indistinguishable_calls_are_kept_or_reported(
-    streamed: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_indistinguishable_calls_are_kept_or_reported(streamed: bool, tmp_path: Path) -> None:
     """I5 when the backend repeats the tool call ID and the completion ID.
 
     Accepted: all pairs reach the request, or an SDK error is raised before the turn-4
-    request is sent, or an SDK warning names the colliding call ID.
+    request is sent, or an SDK warning naming the colliding call ID was logged before the
+    turn-4 request arrived at the server. A warning logged only afterwards does not count.
     """
     server = FakeChatServer(call_ids="call_0", completion_ids="repeated", identical_arguments=False)
-    caplog.set_level(logging.WARNING, logger="openai.agents")
     try:
         sent, stored = await _conversation(server, tmp_path, streamed)
     except AgentsException:
@@ -281,13 +296,8 @@ async def test_indistinguishable_calls_are_kept_or_reported(
         return
 
     assert _stored_pairs(stored) == [(a, o) for _, a, o in _expected_pairs(False)]
-    collision_reported = any(
-        record.name == "openai.agents"
-        and record.levelno >= logging.WARNING
-        and "call_0" in record.getMessage()
-        for record in caplog.records
-    )
-    if collision_reported:
+    assert len(server.requests) == 7
+    if server.warnings_at_request[-1] > 0:
         return
     assert _sent_pairs(sent) == _expected_pairs(False)
 
