@@ -20,6 +20,7 @@ from .._tool_identity import get_hosted_mcp_approval_request_identity
 from .._tool_invocation import tool_output_identity
 from ..agent_tool_state import drop_agent_tool_run_result
 from ..items import ItemHelpers, RunItem, ToolCallOutputItem, TResponseInputItem
+from ..logger import logger
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
 
@@ -837,8 +838,9 @@ def deduplicate_input_items_preferring_latest(
     """
     latest_by_key: dict[str, TResponseInputItem] = {}
     anchor_index_by_key: dict[str, int] = {}
+    keys = _origin_scoped_dedupe_keys(items)
     for index, item in enumerate(items):
-        dedupe_key = _dedupe_key(item)
+        dedupe_key = keys[index]
         if dedupe_key is None:
             continue
 
@@ -853,12 +855,56 @@ def deduplicate_input_items_preferring_latest(
 
     deduplicated: list[TResponseInputItem] = []
     for index, item in enumerate(items):
-        dedupe_key = _dedupe_key(item)
+        dedupe_key = keys[index]
         if dedupe_key is None:
             deduplicated.append(item)
         elif anchor_index_by_key[dedupe_key] == index:
             deduplicated.append(latest_by_key[dedupe_key])
     return deduplicated
+
+
+def _origin_scoped_dedupe_keys(items: Sequence[TResponseInputItem]) -> list[str | None]:
+    """Scope call_id keys by the model response that produced the call, when it is known.
+
+    Prototype: a tool call that carries provider_data.response_id is keyed by that response,
+    and a later output with the same call_id is keyed by its most recent such call.
+    Items without that field keep their existing key.
+    """
+    origin_by_call_id: dict[str, str] = {}
+    # (call_id, origin) -> (user turn, arguments) of the first call seen with that key.
+    first_call: dict[tuple[str, str], tuple[int, Any]] = {}
+    user_turn = 0
+    keys: list[str | None] = []
+    for item in items:
+        key = _dedupe_key(item)
+        payload = item if type(item) is dict else _coerce_to_dict(item)
+        if payload is not None and payload.get("role") == "user":
+            user_turn += 1
+        if key is not None and key.startswith("call_id:") and payload is not None:
+            call_id = str(payload.get("call_id"))
+            item_type = payload.get("type")
+            provider_data = payload.get("provider_data")
+            origin = provider_data.get("response_id") if isinstance(provider_data, dict) else None
+            if item_type in _TOOL_CALL_TO_OUTPUT_TYPE and isinstance(origin, str):
+                origin_by_call_id[call_id] = origin
+                key = f"{key}@{origin}"
+                seen = first_call.setdefault(
+                    (call_id, origin), (user_turn, payload.get("arguments"))
+                )
+                if seen[0] != user_turn and seen[1] != payload.get("arguments"):
+                    # One model response cannot span two user turns, so the backend reused
+                    # both the tool call ID and the response ID. The calls cannot be told
+                    # apart, and only the latest one will be sent.
+                    logger.warning(
+                        "Tool call %r with response ID %r appears in two turns with different "
+                        "arguments; only the latest call is kept in the model input.",
+                        call_id,
+                        origin,
+                    )
+            elif item_type in _TOOL_CALL_TO_OUTPUT_TYPE.values() and call_id in origin_by_call_id:
+                key = f"{key}@{origin_by_call_id[call_id]}"
+        keys.append(key)
+    return keys
 
 
 def function_tool_error_output(
