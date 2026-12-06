@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import json
 import logging
-import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -40,6 +39,7 @@ from agents import (
     SQLiteSession,
     function_tool,
 )
+from agents.exceptions import AgentsException
 from agents.items import TResponseInputItem
 from agents.run_internal import items as run_items
 
@@ -147,7 +147,9 @@ EXECUTED: list[str] = []
 @function_tool
 def weather(city: str) -> str:
     EXECUTED.append(city)
-    return f"{city}: {WEATHER[city]}"
+    # Each execution returns a distinct result, so swapped outputs are detected even when
+    # the arguments are identical.
+    return f"{city}: {WEATHER[city]} #{len(EXECUTED)}"
 
 
 async def _run(agent: Agent[Any], text: str, session: SQLiteSession, streamed: bool) -> None:
@@ -210,19 +212,31 @@ def _sent_pairs(messages: list[dict[str, Any]]) -> list[tuple[int, str, str]]:
 
 
 def _expected_pairs(identical_arguments: bool) -> list[tuple[int, str, str]]:
-    return [
-        (
-            turn,
-            json.dumps({"city": "Rome" if identical_arguments else city}),
-            f"{'Rome' if identical_arguments else city}: "
-            f"{WEATHER['Rome' if identical_arguments else city]}",
+    expected = []
+    for turn, city in enumerate(CITIES):
+        argument_city = "Rome" if identical_arguments else city
+        expected.append(
+            (
+                turn,
+                json.dumps({"city": argument_city}),
+                f"{argument_city}: {WEATHER[argument_city]} #{turn + 1}",
+            )
         )
-        for turn, city in enumerate(CITIES)
-    ]
+    return expected
 
 
-def _stored_pairs(stored: list[TResponseInputItem]) -> int:
-    return sum(1 for item in stored if cast(dict[str, Any], item).get("type") == "function_call")
+def _stored_pairs(stored: list[TResponseInputItem]) -> list[tuple[str, str]]:
+    """(call arguments, output) for each stored call, paired with the next stored output."""
+    pairs: list[tuple[str, str]] = []
+    pending: list[str] = []
+    for raw in stored:
+        item = cast(dict[str, Any], raw)
+        if item.get("type") == "function_call":
+            pending.append(item["arguments"])
+        elif item.get("type") == "function_call_output":
+            pairs.append((pending.pop(0), item["output"]))
+    assert not pending, "a stored call has no stored output"
+    return pairs
 
 
 # "call_0": a gateway that numbers calls per response; "0": a shape reported for
@@ -240,32 +254,40 @@ async def test_every_stored_pair_reaches_the_next_request_under_its_question(
     )
     sent, stored = await _conversation(server, tmp_path, streamed)
 
-    # Precondition: each question ran the tool once and the session stored three pairs.
+    # Precondition: each question ran the tool once and the session stored all three pairs.
+    expected = _expected_pairs(identical_arguments)
     assert len(EXECUTED) == 3
-    assert _stored_pairs(stored) == 3
+    assert _stored_pairs(stored) == [(arguments, output) for _, arguments, output in expected]
 
-    assert _sent_pairs(sent) == _expected_pairs(identical_arguments)
+    assert _sent_pairs(sent) == expected
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
 async def test_indistinguishable_calls_are_kept_or_reported(
     streamed: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """I5 when the backend repeats the tool call ID and the completion ID."""
-    server = FakeChatServer(call_ids="call_0", completion_ids="repeated", identical_arguments=False)
-    caplog.set_level(logging.WARNING)
-    error: Exception | None = None
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            sent, stored = await _conversation(server, tmp_path, streamed)
-        except Exception as exc:  # an explicit error before sending is acceptable (I5)
-            error = exc
+    """I5 when the backend repeats the tool call ID and the completion ID.
 
-    if error is not None:
+    Accepted: all pairs reach the request, or an SDK error is raised before the turn-4
+    request is sent, or an SDK warning names the colliding call ID.
+    """
+    server = FakeChatServer(call_ids="call_0", completion_ids="repeated", identical_arguments=False)
+    caplog.set_level(logging.WARNING, logger="openai.agents")
+    try:
+        sent, stored = await _conversation(server, tmp_path, streamed)
+    except AgentsException:
+        # Three questions take two requests each; turn 4 must not have been sent.
+        assert len(server.requests) == 6
         return
-    assert _stored_pairs(stored) == 3
-    if caught or any(r.levelno >= logging.WARNING for r in caplog.records):
+
+    assert _stored_pairs(stored) == [(a, o) for _, a, o in _expected_pairs(False)]
+    collision_reported = any(
+        record.name == "openai.agents"
+        and record.levelno >= logging.WARNING
+        and "call_0" in record.getMessage()
+        for record in caplog.records
+    )
+    if collision_reported:
         return
     assert _sent_pairs(sent) == _expected_pairs(False)
 
@@ -302,18 +324,23 @@ def _output(text: str) -> dict[str, Any]:
     return {"type": "function_call_output", "call_id": "call_0", "output": text}
 
 
-@pytest.mark.parametrize("response_id", [None, "chatcmpl-1"], ids=["no-origin", "same-origin"])
+@pytest.mark.parametrize(
+    ("first_origin", "second_origin"),
+    [(None, None), ("chatcmpl-1", "chatcmpl-1"), ("chatcmpl-1", None), (None, "chatcmpl-1")],
+    ids=["no-origin", "same-origin", "origin-then-none", "none-then-origin"],
+)
 def test_replay_of_the_same_call_is_collapsed_to_the_latest_value(
-    response_id: str | None,
+    first_origin: str | None, second_origin: str | None
 ) -> None:
-    """R: a call replayed with a corrected value, from the same response or without any
-    recorded origin, keeps only its latest call and latest output."""
+    """R: a call replayed with a corrected value, from the same response, without any
+    recorded origin, or in a history that mixes both, keeps only its latest call and
+    latest output, as on main."""
     user = {"role": "user", "content": "q"}
     items = [
         user,
-        _call('{"city": "Rome"}', response_id),
+        _call('{"city": "Rome"}', first_origin),
         _output("old"),
-        _call('{"city": "Oslo"}', response_id),
+        _call('{"city": "Oslo"}', second_origin),
         _output("new"),
     ]
 

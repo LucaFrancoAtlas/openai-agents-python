@@ -867,9 +867,20 @@ def _origin_scoped_dedupe_keys(items: Sequence[TResponseInputItem]) -> list[str 
     """Scope call_id keys by the model response that produced the call, when it is known.
 
     Prototype: a tool call that carries provider_data.response_id is keyed by that response,
-    and a later output with the same call_id is keyed by its most recent such call.
-    Items without that field keep their existing key.
+    and a later output with the same call_id is keyed by its most recent such call. A call_id
+    is scoped only when every call that uses it carries a response ID; otherwise all items with
+    that call_id keep their existing key, so mixed or older histories behave as before.
     """
+    unscoped_call_ids: set[str] = set()
+    for item in items:
+        payload = item if type(item) is dict else _coerce_to_dict(item)
+        if payload is None or payload.get("type") not in _TOOL_CALL_TO_OUTPUT_TYPE:
+            continue
+        provider_data = payload.get("provider_data")
+        if not (
+            isinstance(provider_data, dict) and isinstance(provider_data.get("response_id"), str)
+        ):
+            unscoped_call_ids.add(str(payload.get("call_id")))
     origin_by_call_id: dict[str, str] = {}
     # (call_id, origin) -> (user turn, arguments) of the first call seen with that key.
     first_call: dict[tuple[str, str], tuple[int, Any]] = {}
@@ -882,6 +893,9 @@ def _origin_scoped_dedupe_keys(items: Sequence[TResponseInputItem]) -> list[str 
             user_turn += 1
         if key is not None and key.startswith("call_id:") and payload is not None:
             call_id = str(payload.get("call_id"))
+            if call_id in unscoped_call_ids:
+                keys.append(key)
+                continue
             item_type = payload.get("type")
             provider_data = payload.get("provider_data")
             origin = provider_data.get("response_id") if isinstance(provider_data, dict) else None
