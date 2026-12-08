@@ -44,6 +44,7 @@ from .._tool_identity import (
 from ..agent import Agent
 from ..agent_tool_state import (
     consume_agent_tool_run_result,
+    get_agent_tool_resume_state,
     get_agent_tool_state_scope,
     peek_agent_tool_run_result,
 )
@@ -2185,6 +2186,7 @@ class _FunctionToolBatchExecutor:
         )
         nested_interruptions = self._get_nested_tool_interruptions(nested_run_result)
         if nested_interruptions:
+            _raise_if_reoffering_started_nested_invocation(nested_run_result, nested_interruptions)
             return real_result
 
         task_state.in_post_invoke_phase = True
@@ -2927,3 +2929,38 @@ def _normalize_exit_code(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _raise_if_reoffering_started_nested_invocation(
+    nested_run_result: Any,
+    nested_interruptions: list[ToolApprovalItem],
+) -> None:
+    """Fail closed instead of offering an approval whose tool already started.
+
+    A stored nested Agent.as_tool() result can outlive a resume that was cancelled or timed out
+    while the approved nested tool was running. Re-surfacing its interruptions would ask for the
+    same approval again even though the tool already executed. An approval whose tool never
+    started (for example, the child failed earlier) is still offered again.
+    """
+    resume_state = get_agent_tool_resume_state(nested_run_result)
+    to_state = getattr(nested_run_result, "to_state", None)
+    nested_state = (
+        resume_state if resume_state is not None else (to_state() if callable(to_state) else None)
+    )
+    if nested_state is None:
+        return
+    for interruption in nested_interruptions:
+        find_owner = getattr(nested_state, "_find_nested_approval_state", None)
+        owner = find_owner(interruption) if callable(find_owner) else None
+        leaf_state, leaf_item = owner or (nested_state, interruption)
+        leaf_context = getattr(leaf_state, "_context", None)
+        invocations = getattr(leaf_context, "_tool_invocations", None)
+        call_id = get_tool_approval_item_call_id(leaf_item)
+        if not isinstance(invocations, dict) or not call_id:
+            continue
+        record = invocations.get(call_id)
+        if record is not None and record.executed and not record.completed:
+            raise ModelBehaviorError(
+                "A tool call already executed, but its output was not committed. "
+                "Start a new run instead of retrying the invocation."
+            )
